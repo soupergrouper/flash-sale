@@ -1,0 +1,103 @@
+services:
+  redis:
+    image: redis:8.2.1-alpine
+    command: ["redis-server","--appendonly","yes","--save",""]
+    ports: ["6379:6379"]
+    healthcheck:
+      test: [ "CMD", "redis-cli", "ping" ]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    networks: [flashsale]
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: test-user
+      POSTGRES_PASSWORD: test-pass
+      POSTGRES_DB: flashsale
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U test-user -d flashsale" ]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+    networks: [flashsale]
+
+  migration:
+    image: kukymbr/goose-docker:3.24.3
+    working_dir: /workspace
+    environment:
+      - GOOSE_DRIVER=postgres
+      - GOOSE_DBSTRING=host=postgres port=5432 user=test-user password=test-pass dbname=flashsale
+    volumes:
+      - ./script/migrations:/migrations
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [flashsale]
+
+  test:
+    working_dir: /workspace
+    build:
+      dockerfile: ./test/Dockerfile
+    environment:
+      REDIS_ADDR: redis:6379
+      POSTGRES_DSN: postgres://test-user:test-pass@postgres:5432/flashsale?sslmode=disable
+      CGO_ENABLED: "0"
+    depends_on:
+      redis:
+        condition: service_healthy
+      migration:
+        condition: service_completed_successfully
+    networks: [flashsale]
+    command: >
+      sh -c "CGO_ENABLED=0 go test ./internal/... -v -p 1"
+
+  e2e:
+    working_dir: /workspace
+    build:
+      dockerfile: ./test/Dockerfile
+    environment:
+      REDIS_ADDR: redis:6379
+      POSTGRES_DSN: postgres://test-user:test-pass@postgres:5432/flashsale?sslmode=disable
+      FLASHSALE_URL: http://flashsale:8080
+      CGO_ENABLED: "0"
+    depends_on:
+      redis:
+        condition: service_healthy
+      migration:
+        condition: service_completed_successfully
+    networks: [ flashsale ]
+    command: >
+      sh -c "CGO_ENABLED=0 go test ./e2e/... -v -p 1"
+
+  flashsale:
+    build:
+      dockerfile: ./Dockerfile
+    networks: [flashsale]
+    depends_on:
+      redis:
+          condition: service_healthy
+      migration:
+        condition: service_completed_successfully
+    ports: ["8080:8080"]
+    environment:
+      REDIS_ADDR: redis:6379
+      POSTGRES_DSN: postgres://test-user:test-pass@postgres:5432/flashsale?sslmode=disable
+
+  load:
+    build:
+      dockerfile: ./load/Dockerfile
+    networks: [ flashsale ]
+    depends_on: [flashsale]
+    environment:
+      REDIS_ADDR: redis:6379
+      FLASHSALE_URL: http://flashsale:8080
+      RPS: ${RPS:-1000}
+      TIMEOUT_SEC: ${TIMEOUT_SEC:-60}
+
+networks:
+  flashsale:
+    driver: bridge
